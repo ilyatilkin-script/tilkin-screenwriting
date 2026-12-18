@@ -1,0 +1,81 @@
+name: Telegram publishing
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/telegram-publishing.yml']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Check connection or publish an approved post'
+        type: choice
+        options: [check, publish]
+        default: check
+      message:
+        description: 'Approved Telegram post (plain text)'
+        type: string
+        required: false
+      confirm:
+        description: 'I approve this exact post for the channel'
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: telegram-publishing
+  cancel-in-progress: false
+jobs:
+  telegram:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      MODE: ${{ inputs.mode || 'check' }}
+      MESSAGE: ${{ inputs.message }}
+      CONFIRM: ${{ inputs.confirm }}
+      CHANNEL: '@TILKIN_SCREENWRITING'
+    steps:
+      - name: Check bot and optionally publish
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          token = os.environ.get('BOT_TOKEN', '')
+          if not token:
+              sys.exit('Missing TELEGRAM_BOT_TOKEN')
+          def call(method, payload):
+              try:
+                  req = urllib.request.Request(
+                      'https://api.telegram.org/bot' + token + '/' + method,
+                      data=json.dumps(payload).encode(),
+                      headers={'Content-Type': 'application/json'})
+                  with urllib.request.urlopen(req, timeout=20) as response:
+                      result = json.load(response)
+              except urllib.error.HTTPError as exc:
+                  sys.exit(f'Telegram {method}: HTTP {exc.code}')
+              except Exception:
+                  sys.exit(f'Telegram {method}: network or response error; do not retry a send blindly')
+              if not result.get('ok'):
+                  sys.exit(f'Telegram {method}: API error')
+              return result['result']
+          me = call('getMe', {})
+          if me.get('username', '').lower() != 'tilkinpublishingbot':
+              sys.exit('Unexpected bot identity')
+          chat = call('getChat', {'chat_id': os.environ['CHANNEL']})
+          if chat.get('type') != 'channel' or chat.get('username', '').lower() != 'tilkin_screenwriting':
+              sys.exit('Unexpected channel identity')
+          member = call('getChatMember', {'chat_id': chat['id'], 'user_id': me['id']})
+          if member.get('status') != 'administrator' or not member.get('can_post_messages'):
+              sys.exit('Bot lacks channel posting permission')
+          print('Connection verified: @TilkinPublishingBot can post to @TILKIN_SCREENWRITING')
+          if os.environ['MODE'] != 'publish':
+              print('Check only. No post sent.')
+              sys.exit(0)
+          if os.environ.get('CONFIRM', '').lower() != 'true':
+              sys.exit('Explicit confirmation required')
+          if os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch' or os.environ.get('GITHUB_RUN_ATTEMPT') != '1':
+              sys.exit('Publishing requires a fresh manual run; reruns are disabled to avoid duplicates')
+          message = os.environ.get('MESSAGE', '').strip()
+          if not message or len(message.encode('utf-16-le')) // 2 > 4096:
+              sys.exit('Invalid message length')
+          post = call('sendMessage', {'chat_id': chat['id'], 'text': message})
+          print('Published: https://t.me/TILKIN_SCREENWRITING/' + str(post['message_id']))
+          PY
