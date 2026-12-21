@@ -12,21 +12,28 @@ jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        feed: [tilkin-ru, tilkin-en, arsenev-ru]
     steps:
       - name: Read public RSS feeds
         shell: bash
+        env:
+          RSS_FEED: ${{ matrix.feed }}
         run: |
           python3 - <<'PY'
           import urllib.request, urllib.parse, urllib.error
           import xml.etree.ElementTree as ET
           from datetime import datetime, timezone, timedelta
           from email.utils import parsedate_to_datetime
-          import json
+          import json, os, time
           feeds = [
               ("tilkin-ru", '"Илья Тилькин"', "ru", "RU", "RU:ru"),
               ("tilkin-en", '"Ilya Tilkin"', "en-US", "US", "US:en"),
               ("arsenev-ru", '"Арсеньев" сериал', "ru", "RU", "RU:ru"),
           ]
+          feeds = [feed for feed in feeds if feed[0] == os.environ['RSS_FEED']]
           now = datetime.now(timezone.utc)
           def emit(prefix, data):
               print(prefix + " " + json.dumps(data, ensure_ascii=False), flush=True)
@@ -39,10 +46,21 @@ jobs:
                   request = urllib.request.Request(url, headers={
                       "User-Agent": "Mozilla/5.0 (compatible; TilkinNewsMonitor/1.0)",
                       "Accept": "application/rss+xml, application/xml, text/xml"})
-                  with urllib.request.urlopen(request, timeout=35) as response:
-                      result["http_status"] = response.status
-                      result["content_type"] = response.headers.get("Content-Type", "")
-                      raw = response.read(5242881)
+                  for attempt in range(2):
+                      try:
+                          with urllib.request.urlopen(request, timeout=35) as response:
+                              result["http_status"] = response.status
+                              result["content_type"] = response.headers.get("Content-Type", "")
+                              raw = response.read(5242881)
+                          break
+                      except urllib.error.HTTPError as exc:
+                          if exc.code != 429 or attempt == 1:
+                              raise
+                          retry_after = exc.headers.get("Retry-After", "")
+                          delay = int(retry_after) if retry_after.isdigit() else 60
+                          if delay > 120:
+                              raise
+                          time.sleep(max(60, delay))
                   if len(raw) > 5242880:
                       raise ValueError("RSS response exceeds 5 MiB")
                   root = ET.fromstring(raw)
